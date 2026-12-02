@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Weryfikacja integralności{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>Weryfikacja integralności dziennika</h1>
+  <p class="hint">Przeliczono łańcuch MD5 dla wszystkich wpisów i porównano jego koniec z kotwicą w bazie danych.</p>
+  {% if v.ok %}
+  <p class="alert success">✔ Dziennik nienaruszony – sprawdzono {{ v.entry_count }} wpisów.</p>
+  {% else %}
+  <p class="alert error">✘ Wykryto ingerencję w dziennik ({{ v.problems | length }} problemów).
+    Wpisy w pliku: {{ v.entry_count }}, według kotwicy: {{ v.anchor_count }}.</p>
+  <table>
+    <thead><tr><th>Linia</th><th>Typ</th><th>Opis</th></tr></thead>
+    <tbody>
+      {% for p in v.problems %}
+      <tr>
+        <td>{{ p.line_no or "–" }}</td>
+        <td><code>{{ p.kind }}</code></td>
+        <td>{{ p.message }}{% if p.raw %}<pre class="raw">{{ p.raw }}</pre>{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  <p><a href="/admin/audit">« Powrót do dziennika</a></p>
+</section>
+{% endblock %}

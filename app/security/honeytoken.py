@@ -6,7 +6,7 @@ sends an e-mail.
 import httpx2 as httpx
 
 from app.config import settings
-from app.security.audit import logger
+from app.security.audit import FAILURE, log_event
 
 
 def trigger_account_canary(login: str, ip: str, user_agent: str) -> None:
@@ -22,4 +22,5 @@ def trigger_account_canary(login: str, ip: str, user_agent: str) -> None:
             timeout=5.0,
         )
     except httpx.HTTPError as exc:
-        logger.error("event=CANARY_ERROR error=%r", str(exc))
+        log_event("CANARY_ERROR", result=FAILURE, user=login, ip=ip,
+                  description="Nie udało się wywołać tokenu Canarytokens", error=str(exc))

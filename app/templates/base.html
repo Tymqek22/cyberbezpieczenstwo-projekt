@@ -3,21 +3,25 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}Aplikacja{% endblock %} – Moduł 2</title>
+  <title>{% block title %}Aplikacja{% endblock %} – Moduł 3</title>
   <link rel="stylesheet" href="/static/style.css">
   {% block head %}{% endblock %}
 </head>
 <body{% if ctx %} data-idle-minutes="{{ ctx.app_settings.session_idle_minutes }}"{% endif %}>
   <header class="topbar">
-    <span class="brand">🔐 Moduł 2</span>
+    <span class="brand">🔐 Moduł 3</span>
     {% if ctx %}
     <nav>
       {% if ctx.can("articles:read") %}<a href="/articles">Artykuły</a>{% endif %}
       {% if ctx.can("users:read") %}<a href="/admin/users">Użytkownicy</a>{% endif %}
       {% if ctx.can("settings:manage") %}<a href="/admin/settings">Ustawienia</a>{% endif %}
+      {% if ctx.can("audit:read") %}<a href="/admin/audit">Dziennik zdarzeń</a>{% endif %}
       <a href="/account/change-password">Zmiana hasła</a>
     </nav>
     <div class="who">
+      {% if ctx.can("notifications:read") %}{% set unread = unread_notifications() %}
+      <a href="/notifications" class="bell{% if unread %} has-unread{% endif %}" title="Powiadomienia o alertach">🔔{% if unread %}<span class="count">{{ unread }}</span>{% endif %}</a>
+      {% endif %}
       {{ ctx.user.login }} <span class="badge">{{ ctx.user.role.name }}</span>
       <span class="idle" id="idle-counter" title="Czas do automatycznego wylogowania"></span>
       <form method="post" action="/logout" class="inline">

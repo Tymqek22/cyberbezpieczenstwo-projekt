@@ -11,6 +11,7 @@ from app.db import get_db
 from app.deps import AuthContext, require_permission, verify_csrf
 from app.models import Role, User
 from app.security import lockout, sessions
+from app.security.audit import FAILURE, SUCCESS, client_ip, log_event
 from app.security.otp import generate_otp, otp_expiry
 from app.security.passwords import hash_password
 from app.templating import templates
@@ -98,6 +99,8 @@ def user_create(
     elif db.scalar(select(User).where(func.lower(User.login) == login.lower())):
         errors.append("Użytkownik o takim loginie już istnieje.")
     if errors:
+        log_event("USER_CREATE", result=FAILURE, user=ctx.user.login, ip=client_ip(request),
+                  description="; ".join(errors), target=login)
         roles = db.scalars(select(Role).order_by(Role.id)).all()
         form = {"login": login, "first_name": first_name, "last_name": last_name, "email": email, "role_id": role_id}
         return templates.TemplateResponse(
@@ -118,6 +121,8 @@ def user_create(
     db.add(user)
     db.flush()
     otp = _assign_otp(db, user)
+    log_event("USER_CREATE", result=SUCCESS, user=ctx.user.login, ip=client_ip(request),
+              description=f"Utworzono konto {user.login} z rolą {role.name}", target=user.login)
     return _show_otp(request, ctx, user, otp, "utworzenie konta")
 
 
@@ -151,6 +156,8 @@ def user_update(
     errors = _validate_user_fields(first_name, last_name, email, role)
     if user.is_system and role is not None and role.id != user.role_id:
         errors.append("Nie można zmienić roli konta ADMIN.")
+        log_event("SYSTEM_ACCOUNT_PROTECTED", result=FAILURE, user=ctx.user.login, ip=client_ip(request),
+                  description=f"Odrzucona zmiana roli konta systemowego na {role.name}", target=user.login)
     if errors:
         roles = db.scalars(select(Role).order_by(Role.id)).all()
         form = {"first_name": first_name, "last_name": last_name, "email": email, "role_id": role_id}
@@ -160,37 +167,64 @@ def user_update(
             {"ctx": ctx, "roles": roles, "target": user, "form": form, "errors": errors},
             status_code=400,
         )
+    old_role = user.role.name
+    changes = _diff(
+        {"first_name": user.first_name, "last_name": user.last_name, "email": user.email},
+        {"first_name": first_name.strip(), "last_name": last_name.strip(), "email": email.strip()},
+    )
     user.first_name = first_name.strip()
     user.last_name = last_name.strip()
     user.email = email.strip()
     user.role = role
     db.commit()
+    ip = client_ip(request)
+    if changes:
+        log_event("USER_UPDATE", result=SUCCESS, user=ctx.user.login, ip=ip,
+                  description=f"Zmieniono dane konta {user.login}: {changes}", target=user.login)
+    if role.name != old_role:
+        log_event("ROLE_CHANGE", result=SUCCESS, user=ctx.user.login, ip=ip,
+                  description=f"Rola konta {user.login}: {old_role} → {role.name}", target=user.login)
     return RedirectResponse("/admin/users", status_code=303)
 
 
 # --- Block / reset / delete --------------------------------------------------
 
-def _forbid_system(user: User) -> None:
+def _diff(old: dict[str, object], new: dict[str, object]) -> str:
+    """'field: old→new' for every changed field (for the security log)."""
+    return ", ".join(f"{key}: {old[key]}→{new[key]}" for key in old if old[key] != new[key])
+
+
+def _forbid_system(request: Request, ctx: AuthContext, user: User, operation: str) -> None:
     if user.is_system:
+        log_event("SYSTEM_ACCOUNT_PROTECTED", result=FAILURE, user=ctx.user.login, ip=client_ip(request),
+                  description=f"Odrzucona operacja „{operation}” na koncie systemowym", target=user.login)
         raise HTTPException(400, "Operacja niedozwolona dla konta ADMIN")
 
 
 @router.post("/users/{user_id}/block", dependencies=[Depends(verify_csrf)])
-def user_block(user_id: int, ctx: AuthContext = Depends(can_manage_users), db: Session = Depends(get_db)):
+def user_block(
+    request: Request, user_id: int, ctx: AuthContext = Depends(can_manage_users), db: Session = Depends(get_db)
+):
     user = _get_user(db, user_id)
-    _forbid_system(user)
+    _forbid_system(request, ctx, user, "blokada")
     user.is_blocked = True
     db.commit()
     sessions.revoke_all_for_user(db, user.id)
+    log_event("USER_BLOCK", result=SUCCESS, user=ctx.user.login, ip=client_ip(request),
+              description=f"Zablokowano konto {user.login}", target=user.login)
     return RedirectResponse("/admin/users", status_code=303)
 
 
 @router.post("/users/{user_id}/unblock", dependencies=[Depends(verify_csrf)])
-def user_unblock(user_id: int, ctx: AuthContext = Depends(can_manage_users), db: Session = Depends(get_db)):
+def user_unblock(
+    request: Request, user_id: int, ctx: AuthContext = Depends(can_manage_users), db: Session = Depends(get_db)
+):
     user = _get_user(db, user_id)
     user.is_blocked = False
     db.commit()
     lockout.reset(db, user)  # also lifts a failed-login lockout
+    log_event("USER_UNBLOCK", result=SUCCESS, user=ctx.user.login, ip=client_ip(request),
+              description=f"Odblokowano konto {user.login} (także blokadę czasową)", target=user.login)
     return RedirectResponse("/admin/users", status_code=303)
 
 
@@ -201,15 +235,23 @@ def user_reset_password(
     user = _get_user(db, user_id)
     otp = _assign_otp(db, user)
     lockout.reset(db, user)
+    # The OTP itself is never logged
+    log_event("PASSWORD_RESET", result=SUCCESS, user=ctx.user.login, ip=client_ip(request),
+              description=f"Wygenerowano hasło jednorazowe dla konta {user.login}", target=user.login)
     return _show_otp(request, ctx, user, otp, "reset hasła")
 
 
 @router.post("/users/{user_id}/delete", dependencies=[Depends(verify_csrf)])
-def user_delete(user_id: int, ctx: AuthContext = Depends(can_manage_users), db: Session = Depends(get_db)):
+def user_delete(
+    request: Request, user_id: int, ctx: AuthContext = Depends(can_manage_users), db: Session = Depends(get_db)
+):
     user = _get_user(db, user_id)
-    _forbid_system(user)
+    _forbid_system(request, ctx, user, "usunięcie")
+    login = user.login
     db.delete(user)
     db.commit()
+    log_event("USER_DELETE", result=SUCCESS, user=ctx.user.login, ip=client_ip(request),
+              description=f"Usunięto konto {login}", target=login)
     return RedirectResponse("/admin/users", status_code=303)
 
 
@@ -243,13 +285,22 @@ def settings_save(
     if not 1 <= max_failed_logins <= 20:
         errors.append("Limit błędnych logowań: 1–20.")
     s = ctx.app_settings
-    if not errors:
+    ip = client_ip(request)
+    if errors:
+        log_event("SETTINGS_CHANGE", result=FAILURE, user=ctx.user.login, ip=ip, description="; ".join(errors))
+    else:
+        fields = ("date_rule_enabled", "password_max_age_days", "session_idle_minutes",
+                  "password_history_count", "max_failed_logins")
+        old = {f: getattr(s, f) for f in fields}
         s.date_rule_enabled = date_rule_enabled
         s.password_max_age_days = password_max_age_days
         s.session_idle_minutes = session_idle_minutes
         s.password_history_count = password_history_count
         s.max_failed_logins = max_failed_logins
         db.commit()
+        changes = _diff(old, {f: getattr(s, f) for f in fields})
+        log_event("SETTINGS_CHANGE", result=SUCCESS, user=ctx.user.login, ip=ip,
+                  description=f"Zmieniono ustawienia bezpieczeństwa: {changes or 'brak zmian'}")
     return templates.TemplateResponse(
         request,
         "admin/settings.html",

@@ -9,7 +9,7 @@ from app.db import get_db
 from app.deps import AuthContext, get_session_context, password_change_required, verify_csrf
 from app.models import PasswordHistory, User
 from app.security import captcha, sessions
-from app.security.audit import log_event
+from app.security.audit import FAILURE, SUCCESS, client_ip, log_event
 from app.security.passwords import hash_password, verify_password
 from app.security.policy import validate_password
 from app.templating import templates
@@ -65,11 +65,12 @@ def change_password(
     user = ctx.user
     forced = password_change_required(user, ctx.app_settings)
     errors: list[str] = []
-    ip = request.client.host if request.client else ""
+    ip = client_ip(request)
 
     # A form without a valid CAPTCHA token is rejected before any password is checked.
     if not captcha.verify_turnstile(captcha_token, ip):
-        log_event("PASSWORD_CHANGE_CAPTCHA_FAIL", user.login, ip, token_present=bool(captcha_token))
+        log_event("PASSWORD_CHANGE_CAPTCHA_FAIL", result=FAILURE, user=user.login, ip=ip,
+                  description="Niepoprawny token CAPTCHA przy zmianie hasła", captcha_sent=bool(captcha_token))
         return _render(request, ctx, forced, ["Weryfikacja CAPTCHA nie powiodła się. Spróbuj ponownie."], status=400)
 
     # On a forced change the user has just entered their password at login.
@@ -84,9 +85,13 @@ def change_password(
             previous_hashes=previous_hashes(user, ctx.app_settings.password_history_count),
         )
     if errors:
+        # Only the reasons are logged - never the passwords themselves
+        log_event("PASSWORD_CHANGE_FAIL", result=FAILURE, user=user.login, ip=ip,
+                  description="; ".join(errors), forced=forced)
         return _render(request, ctx, forced, errors, status=400)
 
     set_new_password(db, user, new_password, ctx.app_settings.password_history_count)
     sessions.revoke_all_for_user(db, user.id, except_session_id=ctx.session.id)
-    log_event("PASSWORD_CHANGE", user.login, ip, forced=forced)
+    log_event("PASSWORD_CHANGE", result=SUCCESS, user=user.login, ip=ip,
+              description="Hasło zmienione, pozostałe sesje unieważnione", forced=forced)
     return RedirectResponse("/?password_changed=1", status_code=303)

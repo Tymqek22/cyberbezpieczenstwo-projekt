@@ -4,10 +4,15 @@ Each token is single-use and valid for 300 s; Cloudflare enforces both
 (a reused or expired token returns the error code `timeout-or-duplicate`).
 A form submitted without a valid token is rejected.
 """
+import logging
+
 import httpx2 as httpx
 
 from app.config import TURNSTILE_VERIFY_URL, settings
-from app.security.audit import logger
+
+# Technical diagnostics only - the security event itself (CAPTCHA_FAIL) is written
+# to the chained security log by the caller.
+logger = logging.getLogger(__name__)
 
 TOKEN_FIELD = "cf-turnstile-response"  # field name added to the form by the Turnstile widget
 MAX_TOKEN_LENGTH = 2048  # per Cloudflare docs
@@ -25,9 +30,9 @@ def verify_turnstile(token: str, remote_ip: str | None = None) -> bool:
         result = r.json()
     except (httpx.HTTPError, ValueError) as exc:
         # Fail closed: when verification is impossible the request is rejected
-        logger.error("event=CAPTCHA_VERIFY_ERROR error=%r", str(exc))
+        logger.error("Turnstile verification error: %r", str(exc))
         return False
     if not result.get("success"):
-        logger.info("event=CAPTCHA_REJECTED codes=%r", result.get("error-codes", []))
+        logger.info("Turnstile rejected the token: %r", result.get("error-codes", []))
         return False
     return True

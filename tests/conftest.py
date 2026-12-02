@@ -12,7 +12,7 @@ from app.config import settings
 # at import time, so the URL must be set before importing it.
 postgres = PostgresContainer("postgres:16", driver="psycopg").start()
 settings.database_url = postgres.get_connection_url()
-settings.security_log_file = str(Path(tempfile.mkdtemp()) / "security.log")
+settings.audit_log_file = str(Path(tempfile.mkdtemp()) / "audit.log")
 settings.canary_account_url = "https://canary.invalid/token"
 
 from fastapi.testclient import TestClient  # noqa: E402
@@ -48,6 +48,8 @@ def clean_db():
     with engine.begin() as conn:
         tables = ", ".join(t.name for t in Base.metadata.sorted_tables)
         conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
+    # The log file and its anchor (table audit_anchor, truncated above) start empty together
+    Path(settings.audit_log_file).unlink(missing_ok=True)
     with SessionLocal() as db:
         seed_rbac(db)
     yield

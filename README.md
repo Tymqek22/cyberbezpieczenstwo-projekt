@@ -43,7 +43,10 @@ Każde konto startuje z hasłem jednorazowym – przy pierwszym logowaniu wymusz
 | users:read | ✔ | ✔ | – | – |
 | users:manage | ✔ | – | – | – |
 | settings:manage | ✔ | – | – | – |
-| audit:read (moduł 2) | ✔ | ✔ | – | – |
+| audit:read (moduł 3) | ✔ | ✔ | – | – |
+| audit:export (moduł 3) | ✔ | ✔ | – | – |
+| audit:verify (moduł 3) | ✔ | – | – | – |
+| notifications:read (moduł 3) | ✔ | ✔ | – | – |
 
 ## Struktura
 
@@ -64,7 +67,8 @@ app/
     captcha.py        weryfikacja tokenu Cloudflare Turnstile (siteverify)
     lockout.py        blokada konta po N błędnych logowaniach (15 min)
     honeytoken.py     alert Canarytokens przy użyciu konta-pułapki
-    audit.py          log zdarzeń bezpieczeństwa (logs/security.log)
+    audit.py          dziennik zdarzeń z łańcuchem MD5 (logs/audit.log) – moduł 3
+    detection.py      reguły detekcji R1/R2 i alerty – moduł 3
 data/common_passwords.txt   lista zakazanych haseł (SecLists, 100k NCSC)
 scripts/seed.py
 scripts/bot_attack.py       skrypt testowy modułu 2 (tylko własna aplikacja)
@@ -88,7 +92,7 @@ Rozbudowa modułu 1 o ochronę logowania przed ruchem automatycznym. Zadanie dod
 | Pułapka na boty (honeypot) | Ukryte pole `website` (schowane CSS-em, `tabindex="-1"`, `aria-hidden`). Jego wypełnienie → ogólny błąd 401 i wpis `BOT_HONEYPOT`; licznik konta bez zmian. |
 | Canarytoken 1 – konto-pułapka | Konto `backup_admin` (`is_honeytoken`), dane „wyciekają” w komentarzu HTML na stronie logowania. Każda próba logowania → ogólny błąd + wpis `HONEYTOKEN` + wywołanie URL tokenu Canarytokens (alert e-mail). |
 | Canarytoken 2 – klucze AWS | Plik-przynęta z kluczami AWS wygenerowanymi na canarytokens.org (patrz niżej). |
-| Log zdarzeń | `logs/security.log` (moduł `app/security/audit.py`): `LOGIN_OK/FAIL`, `LOCKOUT`, `LOGIN_WHILE_LOCKED`, `CAPTCHA_FAIL`, `BOT_HONEYPOT`, `HONEYTOKEN`, `PASSWORD_CHANGE*`. |
+| Log zdarzeń | Od modułu 3: `logs/audit.log` z łańcuchem MD5 – patrz sekcja „Moduł 3”. |
 
 Kolejność sprawdzeń przy logowaniu: honeypot → konto-pułapka (alert) → CAPTCHA → blokada konta → hasło.
 
@@ -102,7 +106,7 @@ TURNSTILE_SITE_KEY=
 TURNSTILE_SECRET_KEY=
 # Canarytokens.org "Web bug / URL token" dla konta-pułapki backup_admin
 CANARY_ACCOUNT_URL=
-SECURITY_LOG_FILE=logs/security.log
+AUDIT_LOG_FILE=logs/audit.log   # moduł 3 (dawne SECURITY_LOG_FILE nie jest już używane)
 ```
 
 Bez skonfigurowanych kluczy aplikacja używa testowych kluczy Turnstile (widget zawsze przechodzi) –
@@ -133,3 +137,85 @@ pipenv run python -m scripts.bot_attack --target redaktor1 \
 
 Skrypt sprawdza honeypot, konto-pułapkę, limit prób i zmianę hasła bez tokenu, a na końcu wypisuje
 tabelę zestawienia (zabezpieczenie / scenariusz / wynik / status).
+
+---
+
+# Moduł 3 – Monitorowanie i rejestrowanie zdarzeń bezpieczeństwa (wariant 6)
+
+| Element wariantu 6 | Realizacja |
+|---|---|
+| Format zapisu | Plik tekstowy `logs/audit.log` (`AUDIT_LOG_FILE`), jeden wpis w jednej linii, bez rotacji (rotacja przerwałaby łańcuch). |
+| Integralność | Łańcuch MD5: `hash = MD5(treść wpisu łącznie z prev)`, gdzie `prev` to skrót poprzedniego wpisu (dla pierwszego `0`×32). Skrót na końcu linii. Dodatkowo kotwica w bazie (`audit_anchor`: ostatni skrót i liczba wpisów). |
+| Reguła z wariantu | **R2:** ≥ 3 próby logowania na zablokowane konto w ciągu 10 min. Liczy się blokada czasowa po limicie prób (`LOGIN_WHILE_LOCKED`) i blokada przez administratora (`LOGIN_BLOCKED_ACCOUNT`). |
+| Reguła obowiązkowa | **R1:** ≥ 5 nieudanych logowań na jedno konto w ciągu 5 min (`LOGIN_FAIL`, `LOCKOUT` i oba typy prób na zablokowane konto). |
+| Kanał alertu | Powiadomienie w aplikacji: dzwonek 🔔 z licznikiem w menu i strona `/notifications` (Administrator i Audytor). Każdy alert to też wpis `ALERT` w dzienniku. Ta sama reguła nie zgłasza ponownie alertu dla tego samego konta, dopóki poprzedni jest w jej oknie czasowym. |
+
+## Przykładowy wpis
+
+```
+2026-12-02T17:59:55.962718Z | user=nieistnieje | ip=127.0.0.1 | action=CAPTCHA_FAIL | result=FAILURE | desc=Niepoprawny token CAPTCHA przy logowaniu [captcha_sent=True] | prev=00000000000000000000000000000000 | hash=f20b061e7e2353ed8eeafca1e21ebd3e
+```
+
+Pola: kiedy (UTC), kto (`user`; przy logowaniu – konto, na które logowano), skąd (`ip`), co (`action`, `desc`),
+z jakim skutkiem (`result` = `SUCCESS`/`FAILURE`).
+
+## Rejestrowane zdarzenia
+
+| Obszar | Akcje |
+|---|---|
+| Logowanie | `LOGIN_OK`, `LOGIN_FAIL` (z powodem: nieznany login / złe hasło / OTP wygasło), `LOCKOUT`, `LOGIN_WHILE_LOCKED`, `LOGIN_BLOCKED_ACCOUNT`, `LOGOUT`, `SESSION_EXPIRED`, `SESSION_REVOKED_BLOCKED` |
+| Ochrona przed botami (moduł 2) | `CAPTCHA_FAIL`, `BOT_HONEYPOT`, `HONEYTOKEN` (konto-pułapka), `CANARY_ERROR` |
+| Hasła | `PASSWORD_CHANGE`, `PASSWORD_CHANGE_FAIL`, `PASSWORD_CHANGE_CAPTCHA_FAIL`, `PASSWORD_RESET` |
+| Administracja | `USER_CREATE`, `USER_UPDATE`, `ROLE_CHANGE`, `USER_BLOCK`, `USER_UNBLOCK`, `USER_DELETE`, `SYSTEM_ACCOUNT_PROTECTED`, `SETTINGS_CHANGE` (lista zmian `pole: stara→nowa`) |
+| Dostęp | `ACCESS_DENIED` (ścieżka i wymagane uprawnienie), `CSRF_FAIL` |
+| Dziennik | `AUDIT_VIEW`, `AUDIT_EXPORT`, `AUDIT_VERIFY`, `ALERT`, `NOTIFICATION_READ` |
+
+## Ochrona danych i dziennika
+
+- **Log injection:** `audit.clean()` zamienia `\` → `\\`, CR/LF/TAB → `\r` `\n` `\t`, inne znaki sterujące → `\xNN`,
+  `|` → `\|`, i przycina pole do 500 znaków. Wpis zawsze zajmuje jedną linię i nie da się podrobić pól.
+- **Brak sekretów:** hasła (także błędne), tokeny sesji, CSRF i hasła jednorazowe nie są zapisywane.
+  `log_event` odrzuca pola o nazwach zawierających `password`, `token`, `otp`, `secret`, `csrf`, `cookie` lub `key`.
+- **Eksport CSV:** komórki zaczynające się od `= + - @` są poprzedzane apostrofem (ochrona przed CSV injection).
+- **Brak edycji i wyłączania:** w aplikacji nie ma endpointów edycji ani usuwania wpisów ani ustawienia wyłączającego
+  logowanie. Jeśli wpisu nie da się zapisać, żądanie kończy się błędem (fail closed).
+- **Zapis:** blokada wiersza `audit_anchor` (`SELECT … FOR UPDATE`) serializuje zapisy także między procesami.
+
+## Przeglądarka logów – `/admin/audit`
+
+- Filtry: użytkownik, data od/do, typ zdarzenia, wynik. Paginacja po 100 wpisów, najnowsze na górze.
+- Eksport z bieżącymi filtrami: **CSV** (do Excela) i **TXT** (surowe linie z `prev`/`hash` – łańcuch można sprawdzić poza aplikacją).
+- **Weryfikuj integralność** (tylko Administrator). Typy problemów:
+  - `MODIFIED`: zmieniona treść wpisu (numer linii).
+  - `BROKEN_LINK`: usunięty, wstawiony lub przestawiony wpis przed wskazaną linią.
+  - `TRUNCATED`: ucięty koniec pliku (wykrywa kotwica).
+  - `ANCHOR_MISMATCH`: np. przeliczony na nowo cały łańcuch.
+  - `UNPARSEABLE`: uszkodzona linia.
+- Audytor: tylko odczyt i eksport. Próba weryfikacji lub wejścia w ustawienia → 403 i wpis `ACCESS_DENIED`.
+
+## Demonstracja wykrycia manipulacji
+
+1. Zaloguj się jako ADMIN → *Dziennik zdarzeń* → **Weryfikuj integralność** → „Dziennik nienaruszony”.
+2. Otwórz `logs/audit.log` w edytorze i zmień np. `user=jan` na `user=ktos` w jednej linii → weryfikacja: `MODIFIED`, linia N.
+3. Usuń jedną linię ze środka → `BROKEN_LINK` w linii następnej. Usuń ostatnią linię → `TRUNCATED`.
+
+Uwaga: zapisz plik w kodowaniu UTF-8 bez BOM. Końce linii CRLF są tolerowane.
+
+## Uwagi do sprawozdania – MD5 i ograniczenia mechanizmu
+
+- MD5 (i SHA-1) uznaje się za przestarzałe:
+  - Kolizje MD5 da się wygenerować w sekundy (Wang 2004, atak chosen-prefix), a SHA-1 złamano praktycznie (SHAttered 2017).
+  - Oba są bardzo szybkie, więc łatwo je liczyć masowo.
+  - Dziś zaleca się SHA-256/SHA-3, a do uwierzytelniania wpisów – HMAC z tajnym kluczem.
+- Łańcuch bez klucza nie chroni przed atakującym z dostępem do pliku: może zmienić wpis i przeliczyć wszystkie
+  kolejne skróty. Tu wykrywa to kotwica w bazie, ale atakujący z dostępem także do bazy obejdzie i ją. Realna ochrona:
+  - HMAC z kluczem poza serwerem
+  - wysyłka logów na bieżąco do zewnętrznego SIEM (Wazuh, Loki)
+  - nośniki WORM
+  - okresowe publikowanie skrótu (anchoring)
+
+## Testy modułu 3
+
+`tests/test_module3.py` (23 testy): łańcuch i wykrywanie zmian/usunięć/ucięcia, przeliczony łańcuch, log injection,
+brak haseł/tokenów/OTP w logu, rejestrowanie akcji administratora i odmów dostępu, reguły R1/R2 (obie blokady,
+brak duplikatów), powiadomienia, filtry, eksport CSV/TXT, CSV injection, uprawnienia Audytora.

@@ -12,7 +12,7 @@ from app.db import get_db
 from app.deps import AuthContext, get_app_settings, get_session_context, verify_csrf
 from app.models import User
 from app.security import captcha, honeytoken, lockout, sessions
-from app.security.audit import log_event
+from app.security.audit import FAILURE, SUCCESS, client_ip, log_event
 from app.security.passwords import DUMMY_HASH, hash_password, needs_rehash, verify_password
 from app.templating import templates
 
@@ -25,14 +25,11 @@ HONEYPOT_FIELD = "website"  # hidden from humans by CSS; bots filling every fiel
 
 @dataclass
 class LoginResult:
-    status: str  # "ok" | "invalid" | "locked"
+    status: str  # "ok" | "invalid" | "locked" | "blocked"
     user: User | None = None
     lock_seconds: int = 0
     just_locked: bool = False  # this attempt triggered the lockout
-
-
-def _client_ip(request: Request) -> str:
-    return request.client.host if request.client else ""
+    reason: str = ""  # why the login failed - for the log only, never shown to the user
 
 
 def find_user(db: Session, login: str) -> User | None:
@@ -42,7 +39,13 @@ def find_user(db: Session, login: str) -> User | None:
 def authenticate(db: Session, user: User | None, password: str, max_attempts: int) -> LoginResult:
     if user is None:
         verify_password(DUMMY_HASH, password)  # equalize response time
-        return LoginResult("invalid")
+        return LoginResult("invalid", reason="Nieznany login")
+
+    # Account blocked by the administrator: every attempt is logged (variant 6 rule),
+    # the password is not checked and the user gets the generic error.
+    if user.is_blocked:
+        verify_password(DUMMY_HASH, password)
+        return LoginResult("blocked", user, reason="Konto zablokowane przez administratora")
 
     # While locked the password is not checked at all - otherwise a different
     # answer for the correct password would tell the attacker it was guessed.
@@ -54,13 +57,11 @@ def authenticate(db: Session, user: User | None, password: str, max_attempts: in
         if lockout.register_failure(db, user, max_attempts):
             seconds = math.ceil(lockout.lock_remaining(db, user).total_seconds())
             return LoginResult("locked", user, seconds, just_locked=True)
-        return LoginResult("invalid", user)
+        return LoginResult("invalid", user, reason="Niepoprawne hasło")
 
     lockout.reset(db, user)
-    if user.is_blocked:
-        return LoginResult("invalid", user)
     if user.otp_expires_at is not None and datetime.now(timezone.utc) > user.otp_expires_at:
-        return LoginResult("invalid", user)  # one-time password expired
+        return LoginResult("invalid", user, reason="Hasło jednorazowe wygasło")
     if needs_rehash(user.password_hash):
         user.password_hash = hash_password(password)
         db.commit()
@@ -88,26 +89,29 @@ def login(
     honeypot: str = Form("", alias=HONEYPOT_FIELD),
     db: Session = Depends(get_db),
 ):
-    ip = _client_ip(request)
+    ip = client_ip(request)
     user_agent = request.headers.get("user-agent", "")
     invalid = lambda: _render_login(request, 401, error=LOGIN_ERROR, login=login)  # noqa: E731
 
     # 1. Honeypot - a human never sees this field. Generic answer, so the bot does not learn it was caught.
     if honeypot:
-        log_event("BOT_HONEYPOT", login, ip, field_value=honeypot[:100], ua=user_agent)
+        log_event("BOT_HONEYPOT", result=FAILURE, user=login, ip=ip,
+                  description="Wypełnione ukryte pole formularza logowania", field_value=honeypot[:100], ua=user_agent)
         return invalid()
 
     # 2. Decoy account - any attempt (even before CAPTCHA) is an incident.
     user = find_user(db, login)
     if user is not None and user.is_honeytoken:
         verify_password(DUMMY_HASH, password)  # same timing as a normal attempt
-        log_event("HONEYTOKEN", user.login, ip, ua=user_agent)
+        log_event("HONEYTOKEN", result=FAILURE, user=user.login, ip=ip,
+                  description="Próba logowania na konto-pułapkę", ua=user_agent)
         background.add_task(honeytoken.trigger_account_canary, user.login, ip, user_agent)
         return invalid()
 
     # 3. CAPTCHA - checked before touching the account, so failures do not lock anyone out.
     if not captcha.verify_turnstile(captcha_token, ip):
-        log_event("CAPTCHA_FAIL", login, ip, token_present=bool(captcha_token))
+        log_event("CAPTCHA_FAIL", result=FAILURE, user=login, ip=ip,
+                  description="Niepoprawny token CAPTCHA przy logowaniu", captcha_sent=bool(captcha_token))
         return _render_login(request, 400, error=CAPTCHA_ERROR, login=login)
 
     # 4-5. Lockout and password
@@ -115,17 +119,26 @@ def login(
     result = authenticate(db, user, password, app_settings.max_failed_logins)
 
     if result.status == "locked":
-        event = "LOCKOUT" if result.just_locked else "LOGIN_WHILE_LOCKED"
-        log_event(event, result.user.login, ip, remaining_s=result.lock_seconds)
+        if result.just_locked:
+            log_event("LOCKOUT", result=FAILURE, user=result.user.login, ip=ip,
+                      description=f"Konto zablokowane po {app_settings.max_failed_logins} nieudanych próbach",
+                      remaining_s=result.lock_seconds)
+        else:
+            log_event("LOGIN_WHILE_LOCKED", result=FAILURE, user=result.user.login, ip=ip,
+                      description="Próba logowania na konto z blokadą czasową", remaining_s=result.lock_seconds)
         response = _render_login(request, 429, login=login, lock_seconds=result.lock_seconds)
         response.headers["Retry-After"] = str(result.lock_seconds)
         return response
+    if result.status == "blocked":
+        log_event("LOGIN_BLOCKED_ACCOUNT", result=FAILURE, user=result.user.login, ip=ip, description=result.reason)
+        return invalid()
     if result.status == "invalid":
-        log_event("LOGIN_FAIL", login, ip, failed_count=result.user.failed_login_count if result.user else None)
+        log_event("LOGIN_FAIL", result=FAILURE, user=result.user.login if result.user else login, ip=ip,
+                  description=result.reason, failed_count=result.user.failed_login_count if result.user else None)
         return invalid()
 
     user = result.user
-    log_event("LOGIN_OK", user.login, ip)
+    log_event("LOGIN_OK", result=SUCCESS, user=user.login, ip=ip, description="Zalogowano")
     # New token on every login (protection against session fixation)
     old = sessions.get_session(db, request.cookies.get(settings.session_cookie_name))
     if old is not None:
@@ -137,8 +150,9 @@ def login(
 
 
 @router.post("/logout", dependencies=[Depends(verify_csrf)])
-def logout(ctx: AuthContext = Depends(get_session_context), db: Session = Depends(get_db)):
+def logout(request: Request, ctx: AuthContext = Depends(get_session_context), db: Session = Depends(get_db)):
     sessions.revoke(db, ctx.session)
+    log_event("LOGOUT", result=SUCCESS, user=ctx.user.login, ip=client_ip(request), description="Wylogowano")
     response = RedirectResponse("/login", status_code=303)
     sessions.clear_session_cookie(response)
     return response
@@ -153,6 +167,8 @@ def session_expired(request: Request, db: Session = Depends(get_db)):
         return RedirectResponse("/", status_code=303)
     if sess is not None:
         sessions.revoke(db, sess)
+        log_event("SESSION_EXPIRED", result=SUCCESS, user=sess.user.login, ip=client_ip(request),
+                  description="Sesja wygasła z powodu bezczynności")
     response = RedirectResponse("/login?expired=1", status_code=303)
     sessions.clear_session_cookie(response)
     return response

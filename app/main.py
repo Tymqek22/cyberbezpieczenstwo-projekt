@@ -5,17 +5,20 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.deps import AuthContext, CsrfError, NotAuthenticated, PasswordChangeRequired, PermissionDenied, get_auth_context
-from app.routers import account, admin, articles, auth
+from app.routers import account, admin, articles, audit as audit_router, auth, notifications
+from app.security.audit import FAILURE, client_ip, log_event
 from app.security.sessions import clear_session_cookie
 from app.templating import templates
 
-app = FastAPI(title="Moduł 1-2 - uwierzytelnianie, autoryzacja, ochrona przed botami", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Moduł 1-3 - uwierzytelnianie, autoryzacja, ochrona przed botami, dziennik zdarzeń", docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 
 app.include_router(auth.router)
 app.include_router(account.router)
 app.include_router(admin.router)
 app.include_router(articles.router)
+app.include_router(audit_router.router)
+app.include_router(notifications.router)
 
 
 @app.middleware("http")
@@ -43,11 +46,15 @@ def handle_password_change_required(request: Request, exc: PasswordChangeRequire
 
 @app.exception_handler(PermissionDenied)
 def handle_permission_denied(request: Request, exc: PermissionDenied):
+    log_event("ACCESS_DENIED", result=FAILURE, user=exc.login, ip=client_ip(request),
+              description=f"{request.method} {request.url.path}", permission=exc.permission)
     return templates.TemplateResponse(request, "403.html", {}, status_code=403)
 
 
 @app.exception_handler(CsrfError)
 def handle_csrf_error(request: Request, exc: CsrfError):
+    log_event("CSRF_FAIL", result=FAILURE, user=exc.login, ip=client_ip(request),
+              description=f"{request.method} {request.url.path}")
     return templates.TemplateResponse(
         request, "403.html", {"message": "Niepoprawny token CSRF. Odśwież stronę i spróbuj ponownie."}, status_code=403
     )

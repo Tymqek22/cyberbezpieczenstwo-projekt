@@ -124,3 +124,35 @@ class Article(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
     author: Mapped[User | None] = relationship(lazy="joined")
+
+
+# --- Module 3: security event log ---------------------------------------------------
+
+class AuditAnchor(Base):
+    """Single row (id=1): hash and number of the last log entry.
+
+    The MD5 chain in the log file detects changes and deletions in the middle of the file;
+    this anchor additionally detects entries cut off from the end.
+    """
+    __tablename__ = "audit_anchor"
+
+    id: Mapped[int] = mapped_column(primary_key=True, default=1)
+    last_hash: Mapped[str] = mapped_column(String(32))
+    entry_count: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Notification(Base):
+    """In-app notification about a security alert (variant 6 alert channel)."""
+    __tablename__ = "notifications"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    rule: Mapped[str] = mapped_column(String(16))
+    title: Mapped[str] = mapped_column(String(200))
+    message: Mapped[str] = mapped_column(Text, default="")
+    target_login: Mapped[str] = mapped_column(String(64), default="")
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    read_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+
+    read_by: Mapped[User | None] = relationship(lazy="joined")

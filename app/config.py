@@ -17,7 +17,9 @@ class Settings(BaseSettings):
     turnstile_site_key: str = TURNSTILE_TEST_SITE_KEY
     turnstile_secret_key: str = TURNSTILE_TEST_SECRET_KEY
     canary_account_url: str = ""  # Canarytokens "Web bug / URL" token for the decoy account
-    security_log_file: str = "logs/security.log"
+
+    # Module 3 - chained security event log (variant 6: text file, MD5 chain)
+    audit_log_file: str = "logs/audit.log"
 
 
 settings = Settings()

@@ -13,6 +13,7 @@ from app.config import settings
 from app.db import get_db
 from app.models import AppSettings, User, UserSession
 from app.security import sessions
+from app.security.audit import FAILURE, SUCCESS, client_ip, log_event
 
 
 class NotAuthenticated(Exception):
@@ -25,11 +26,14 @@ class PasswordChangeRequired(Exception):
 
 
 class PermissionDenied(Exception):
-    pass
+    def __init__(self, permission: str = "", login: str = ""):
+        self.permission = permission
+        self.login = login
 
 
 class CsrfError(Exception):
-    pass
+    def __init__(self, login: str = ""):
+        self.login = login
 
 
 @dataclass
@@ -74,9 +78,13 @@ def get_session_context(request: Request, db: Session = Depends(get_db)) -> Auth
     app_settings = get_app_settings(db)
     if sess.user.is_blocked:
         sessions.revoke(db, sess)
+        log_event("SESSION_REVOKED_BLOCKED", result=FAILURE, user=sess.user.login, ip=client_ip(request),
+                  description="Sesja zakończona - konto zostało zablokowane")
         raise NotAuthenticated()
     if sessions.is_idle_expired(sess, app_settings.session_idle_minutes):
         sessions.revoke(db, sess)
+        log_event("SESSION_EXPIRED", result=SUCCESS, user=sess.user.login, ip=client_ip(request),
+                  description=f"Sesja wygasła po {app_settings.session_idle_minutes} min bezczynności")
         raise NotAuthenticated("expired")
     sessions.touch(db, sess)
     return AuthContext(user=sess.user, session=sess, app_settings=app_settings)
@@ -92,7 +100,7 @@ def get_auth_context(ctx: AuthContext = Depends(get_session_context)) -> AuthCon
 def require_permission(permission: str):
     def dependency(ctx: AuthContext = Depends(get_auth_context)) -> AuthContext:
         if not ctx.can(permission):
-            raise PermissionDenied()
+            raise PermissionDenied(permission, ctx.user.login)
         return ctx
 
     return dependency
@@ -103,4 +111,4 @@ def verify_csrf(
     csrf_token: str = Form(""),
 ) -> None:
     if not sessions.csrf_matches(ctx.session, csrf_token):
-        raise CsrfError()
+        raise CsrfError(ctx.user.login)

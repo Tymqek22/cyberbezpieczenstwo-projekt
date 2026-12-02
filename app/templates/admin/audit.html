@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block title %}Dziennik zdarzeń{% endblock %}
+{% block content %}
+<section class="card">
+  <div class="row">
+    <h1>Dziennik zdarzeń bezpieczeństwa</h1>
+    {% if ctx.can("audit:verify") %}
+    <form method="post" action="/admin/audit/verify" class="inline">
+      <input type="hidden" name="csrf_token" value="{{ ctx.csrf_token }}">
+      <button type="submit">Weryfikuj integralność</button>
+    </form>
+    {% endif %}
+  </div>
+  {% if not ctx.can("audit:verify") %}<p class="alert info">Tryb tylko do odczytu – możesz przeglądać i eksportować dziennik.</p>{% endif %}
+  <p class="hint">Czas w UTC. Dziennik: plik tekstowy z łańcuchem skrótów MD5 (wariant 6). Wpisów nie można edytować ani usuwać.</p>
+
+  <form method="get" action="/admin/audit" class="filters">
+    <label>Użytkownik <input type="text" name="user" value="{{ f.user }}" maxlength="64"></label>
+    <label>Data od <input type="date" name="date_from" value="{{ f.date_from or '' }}"></label>
+    <label>Data do <input type="date" name="date_to" value="{{ f.date_to or '' }}"></label>
+    <label>Typ zdarzenia
+      <select name="action">
+        <option value="">(wszystkie)</option>
+        {% for code, name in actions.items() %}
+        <option value="{{ code }}" {% if f.action == code %}selected{% endif %}>{{ code }} – {{ name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Wynik
+      <select name="result">
+        <option value="">(wszystkie)</option>
+        <option value="SUCCESS" {% if f.result == "SUCCESS" %}selected{% endif %}>SUCCESS</option>
+        <option value="FAILURE" {% if f.result == "FAILURE" %}selected{% endif %}>FAILURE</option>
+      </select>
+    </label>
+    <div class="filter-buttons">
+      <button type="submit">Filtruj</button>
+      <a href="/admin/audit">Wyczyść</a>
+    </div>
+  </form>
+
+  <div class="row">
+    <p>Znaleziono wpisów: <strong>{{ total }}</strong></p>
+    {% if ctx.can("audit:export") %}
+    <div>
+      <a class="button" href="/admin/audit/export?format=csv{% if qs %}&{{ qs }}{% endif %}">Eksport CSV</a>
+      <a class="button" href="/admin/audit/export?format=txt{% if qs %}&{{ qs }}{% endif %}">Eksport TXT (z hashami)</a>
+    </div>
+    {% endif %}
+  </div>
+
+  <table class="audit">
+    <thead>
+      <tr><th>#</th><th>Czas (UTC)</th><th>Użytkownik</th><th>IP</th><th>Akcja</th><th>Wynik</th><th>Opis</th></tr>
+    </thead>
+    <tbody>
+      {% for e in entries %}
+      <tr class="{% if e.action == 'ALERT' %}alert-row{% endif %}">
+        <td>{{ e.line_no }}</td>
+        <td class="nowrap">{{ e.ts.strftime("%Y-%m-%d %H:%M:%S") }}</td>
+        <td>{{ e.user }}</td>
+        <td>{{ e.ip }}</td>
+        <td title="{{ actions.get(e.action, '') }}"><code>{{ e.action }}</code></td>
+        <td>{% if e.result == "SUCCESS" %}<span class="badge ok">sukces</span>{% else %}<span class="badge danger">błąd</span>{% endif %}</td>
+        <td>{{ e.desc }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="7">Brak wpisów spełniających kryteria.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  {% if pages > 1 %}
+  <p class="pager">
+    {% if page > 1 %}<a href="?page={{ page - 1 }}{% if qs %}&{{ qs }}{% endif %}">« Nowsze</a>{% endif %}
+    Strona {{ page }} / {{ pages }}
+    {% if page < pages %}<a href="?page={{ page + 1 }}{% if qs %}&{{ qs }}{% endif %}">Starsze »</a>{% endif %}
+  </p>
+  {% endif %}
+</section>
+{% endblock %}

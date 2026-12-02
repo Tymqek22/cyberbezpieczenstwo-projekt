@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Powiadomienia{% endblock %}
+{% block content %}
+<section class="card">
+  <div class="row">
+    <h1>Powiadomienia o alertach</h1>
+    <form method="post" action="/notifications/read-all" class="inline">
+      <input type="hidden" name="csrf_token" value="{{ ctx.csrf_token }}">
+      <button type="submit">Oznacz wszystkie jako przeczytane</button>
+    </form>
+  </div>
+  {% for n in items %}
+  <article class="notification{% if not n.read_at %} unread{% endif %}">
+    <div class="row">
+      <strong>{{ n.title }}</strong>
+      <span class="meta">{{ n.created_at.astimezone().strftime("%Y-%m-%d %H:%M:%S") }}</span>
+    </div>
+    <p>{{ n.message }}</p>
+    {% if n.read_at %}
+    <p class="meta">Przeczytane {{ n.read_at.astimezone().strftime("%Y-%m-%d %H:%M") }}{% if n.read_by %} przez {{ n.read_by.login }}{% endif %}</p>
+    {% else %}
+    <form method="post" action="/notifications/{{ n.id }}/read" class="inline">
+      <input type="hidden" name="csrf_token" value="{{ ctx.csrf_token }}">
+      <button class="link">Oznacz jako przeczytane</button>
+    </form>
+    {% endif %}
+    {% if ctx.can("audit:read") %}<a href="/admin/audit?action=ALERT&user={{ n.target_login | urlencode }}">Zobacz w dzienniku</a>{% endif %}
+  </article>
+  {% else %}
+  <p>Brak powiadomień.</p>
+  {% endfor %}
+</section>
+{% endblock %}
